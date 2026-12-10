@@ -179,7 +179,7 @@ For standard/high-risk documents, separate tables can make constraints, dependen
 
 ### Output location and handoff
 
-Use a user-specified output path first. Otherwise, if a Jira ticket is supplied, propose `<JIRA-key>-technical-prd.md` in the current workspace (for example, `JPD-14-technical-prd.md`); if not, propose `technical-prd.md` there. Confirm before writing. If a candidate file already exists, read it and confirm whether to revise it or choose a new path; never silently overwrite another initiative.
+Use a user-specified output path first. Otherwise, if the current workspace contains `skills/technical-prd-generation/SKILL.md`, propose its `outputs/` folder; in other workspaces, propose the workspace root. Use `<JIRA-key>-technical-prd.md` when a Jira ticket is supplied (for example, `JPD-14-technical-prd.md`), or `technical-prd.md` otherwise. Confirm before writing and create the output folder if needed. If a candidate file already exists, read it and confirm whether to revise it or choose a new path; never silently overwrite another initiative.
 
 This skill is standalone: do not initialise or mutate `.copilot-project.json`, project metadata or a shared team folder. A supplied existing project may use its established `inputs/prd.md` location only with user confirmation and without discarding existing requirements.
 

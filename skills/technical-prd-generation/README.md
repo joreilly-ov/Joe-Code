@@ -31,6 +31,8 @@ The result serves developers defining scope, QA verifying normal/failure/recover
 
 Produces one Markdown TPRD at an agreed path. By default, it proposes `<JIRA-key>-technical-prd.md` when a Jira ticket is supplied, or `technical-prd.md` otherwise, and confirms before writing. It covers the problem, value, scope, affected systems, dependencies, requirements, acceptance coverage, risks, rollout and customer impact, with sections merged or expanded as needed.
 
+When this skill folder is present in the workspace at `skills/technical-prd-generation/`, the default location is its `outputs/` subfolder; otherwise it is the workspace root.
+
 Each TPRD targets 500-900 words, including tables. The skill may exceed this target when needed to preserve requirements, verification or material risks, and flags the exception.
 
 Risks, rollout and open decisions are presented in a combined table with owners.
