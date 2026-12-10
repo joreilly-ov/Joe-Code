@@ -6,6 +6,7 @@ const clients = document.querySelector('#clients');
 const diagnostics = document.querySelector('#diagnostics');
 
 let lastResult = { clients: [] };
+const staleAfterMs = 24 * 60 * 60 * 1000;
 const filterInputs = ['#f-client', '#f-prod', '#f-test', '#f-tablets', '#f-stb', '#f-tv', '#f-aio', '#f-dds', '#f-dwb'].map((s) => document.querySelector(s));
 const [fClient, fProd, fTest, fTablets, fStb, fTv, fAio, fDds, fDwb] = filterInputs;
 const fCount = document.querySelector('#f-count');
@@ -42,16 +43,37 @@ loadLastState();
 async function loadLastState() {
   try {
     const response = await fetch('/api/clients');
+    if (!response.ok) throw new Error('Unable to load saved client data.');
     const result = await response.json();
     if (result.clients?.length) {
       render(result);
-      const when = new Date(result.snapshotSavedAt || result.fetchedAt).toLocaleString();
-      state.textContent = `Saved data from ${when}`;
-      message.textContent = `Showing saved data from ${when}, not live. Press Refresh data to update.`;
+      const age = formatAge(result.fetchedAt);
+      const stale = result.fetchedAt && Date.now() - new Date(result.fetchedAt).getTime() > staleAfterMs;
+      state.textContent = stale ? 'Saved data is stale' : 'Showing saved data';
+      const verificationNote = result.completeness === 'unverified'
+        ? 'Completeness of this older snapshot could not be verified. '
+        : '';
+      message.textContent = `${verificationNote}Showing saved data${age ? ` fetched ${age} ago` : ''}, not live. Press Refresh data to update.`;
       message.hidden = false;
+    } else {
+      state.textContent = 'No saved data';
     }
-  } catch (_error) {
+  } catch (error) {
+    state.textContent = 'Unable to load saved data';
+    message.textContent = error.message;
+    message.hidden = false;
   }
+}
+
+function formatAge(timestamp) {
+  const fetchedAt = timestamp ? new Date(timestamp).getTime() : NaN;
+  if (!Number.isFinite(fetchedAt)) return '';
+
+  const elapsedMs = Math.max(0, Date.now() - fetchedAt);
+  if (elapsedMs < 60 * 60 * 1000) return 'less than an hour';
+  if (elapsedMs < 24 * 60 * 60 * 1000) return `${Math.floor(elapsedMs / (60 * 60 * 1000))} hours`;
+  const days = Math.floor(elapsedMs / (24 * 60 * 60 * 1000));
+  return `${days} day${days === 1 ? '' : 's'}`;
 }
 
 async function refresh() {
@@ -67,7 +89,13 @@ async function refresh() {
       throw new Error(result.message || 'Refresh did not return client data.');
     }
     render(result);
-    state.textContent = `${result.clients.length} Live client${result.clients.length === 1 ? '' : 's'} found`;
+    if (result.refreshStatus !== 'complete') {
+      state.textContent = result.fromSnapshot
+        ? 'Refresh incomplete — showing saved data'
+        : 'Refresh incomplete';
+    } else {
+      state.textContent = `${result.clients.length} Live clients verified`;
+    }
   } catch (error) {
     state.textContent = 'Refresh failed';
     message.textContent = error.message;
@@ -113,6 +141,9 @@ function render(result) {
   if (result.message) {
     message.textContent = result.message;
     message.hidden = false;
+  } else {
+    message.textContent = '';
+    message.hidden = true;
   }
   const fetchedLabel = result.fetchedAt ? `Fetched ${new Date(result.fetchedAt).toLocaleString()}` : '';
   const savedLabel = result.snapshotSavedAt ? `Saved ${new Date(result.snapshotSavedAt).toLocaleString()}` : '';

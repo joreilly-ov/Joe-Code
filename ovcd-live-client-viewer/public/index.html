@@ -22,12 +22,12 @@
         <span id="last-fetched" aria-label="Last update"></span>
       </section>
 
-      <section id="message" class="message" hidden></section>
+      <section id="message" class="message" role="status" aria-live="polite" hidden></section>
 
       <section class="filters" aria-label="Filters">
-        <input id="f-client" type="search" placeholder="Client name">
-        <input id="f-prod" type="search" placeholder="Prod version (e.g. 4.2)">
-        <input id="f-test" type="search" placeholder="Test version">
+        <input id="f-client" type="search" aria-label="Filter by client name" placeholder="Client name">
+        <input id="f-prod" type="search" aria-label="Filter by production version" placeholder="Prod version (e.g. 4.2)">
+        <input id="f-test" type="search" aria-label="Filter by test version" placeholder="Test version">
         <label><input id="f-tablets" type="checkbox"> Has tablets</label>
         <label><input id="f-stb" type="checkbox"> Has STBs</label>
         <label><input id="f-tv" type="checkbox"> Has TVs</label>
@@ -42,17 +42,17 @@
         <table>
           <thead>
             <tr>
-              <th>Client</th>
-              <th>Prod version</th>
-              <th>Last installed / upgraded</th>
-              <th>Test version</th>
-              <th>Last installed / upgraded</th>
-              <th>Tablets count</th>
-              <th>STB count</th>
-              <th>TV count</th>
-              <th>AIO count</th>
-              <th>DDS count</th>
-              <th>DWB device count</th>
+              <th scope="col">Client</th>
+              <th scope="col">Prod version</th>
+              <th scope="col">Last installed / upgraded</th>
+              <th scope="col">Test version</th>
+              <th scope="col">Last installed / upgraded</th>
+              <th scope="col">Tablets count</th>
+              <th scope="col">STB count</th>
+              <th scope="col">TV count</th>
+              <th scope="col">AIO count</th>
+              <th scope="col">DDS count</th>
+              <th scope="col">DWB device count</th>
             </tr>
           </thead>
           <tbody id="clients">

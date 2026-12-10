@@ -6,7 +6,10 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "dev": "node --watch server.js"
+    "dev": "node --watch server.js",
+    "test": "node --test",
+    "check": "node --check server.js && node --check client-data.js && node --check public/app.js && npm test",
+    "audit": "npm audit --omit=dev"
   },
   "dependencies": {
     "express": "^5.1.0",

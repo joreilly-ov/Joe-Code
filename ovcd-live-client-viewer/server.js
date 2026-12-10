@@ -2,6 +2,14 @@ const express = require('express');
 const fs = require('node:fs');
 const path = require('node:path');
 const { chromium } = require('playwright');
+const {
+  areDetailsComplete,
+  isListComplete,
+  isSafeRefreshRequest,
+  parseClient,
+  parseEnvironmentDetails,
+  sanitizeResult
+} = require('./client-data');
 
 const app = express();
 const port = Number(process.env.PORT || 4177);
@@ -21,15 +29,26 @@ app.get('/api/status', (_request, response) => {
     refreshing: Boolean(refreshPromise),
     lastFetchedAt: lastResult?.fetchedAt || null,
     clientCount: lastResult?.clients?.length || 0,
+    refreshStatus: lastResult?.refreshStatus || null,
+    completeness: lastResult?.completeness || null,
     message: lastResult?.message || null
   });
 });
 
 app.get('/api/clients', (_request, response) => {
-  response.json(lastResult || { clients: [], fetchedAt: null, message: 'No data fetched yet.' });
+  response.json(lastResult || sanitizeResult({
+    clients: [],
+    fetchedAt: null,
+    message: 'No data fetched yet.'
+  }));
 });
 
-app.post('/api/refresh', async (_request, response) => {
+app.post('/api/refresh', async (request, response) => {
+  if (!isSafeRefreshRequest(request.get('host'), request.get('origin'), port)) {
+    response.status(403).json({ message: 'Refresh request rejected.' });
+    return;
+  }
+
   if (refreshPromise) {
     response.status(202).json({ message: 'A refresh is already running.' });
     return;
@@ -40,14 +59,18 @@ app.post('/api/refresh', async (_request, response) => {
   });
 
   try {
-    const result = await refreshPromise;
-    response.json(result);
+    response.json(await refreshPromise);
   } catch (error) {
-    response.status(500).json({
-      clients: [],
-      fetchedAt: new Date().toISOString(),
-      message: error.message
+    console.error('OVCD refresh failed.', error);
+    lastResult = sanitizeResult({
+      ...(lastResult || {}),
+      clients: lastResult?.clients || [],
+      message: 'Refresh failed. Showing saved data if available.',
+      refreshStatus: 'failed',
+      fromSnapshot: Boolean(lastResult),
+      diagnostics: lastResult?.diagnostics || {}
     });
+    response.status(500).json(lastResult);
   }
 });
 
@@ -63,20 +86,34 @@ async function getContext() {
   return browserContext;
 }
 
+async function waitForNetworkIdle(page) {
+  try {
+    await page.waitForLoadState('networkidle', { timeout: 15000 });
+  } catch (error) {
+    if (error.name !== 'TimeoutError') {
+      throw error;
+    }
+    console.warn('OVCD page did not reach network idle before timeout; continuing to inspect it.');
+  }
+}
+
 async function refreshClients() {
   const context = await getContext();
   const page = context.pages()[0] || await context.newPage();
 
   await page.goto(siteUrl, { waitUntil: 'domcontentloaded' });
-  await page.waitForLoadState('networkidle', { timeout: 15000 }).catch(() => {});
+  await waitForNetworkIdle(page);
   await page.waitForTimeout(5000);
 
   const showSelectIndex = await page.locator('select').evaluateAll((selects) => selects.findIndex((select) =>
     [...select.options].some((option) => option.textContent.trim() === '100')
   ));
+  let pageSize = null;
   if (showSelectIndex >= 0) {
-    await page.locator('select').nth(showSelectIndex).selectOption({ label: '100' });
+    const pageSizeSelect = page.locator('select').nth(showSelectIndex);
+    await pageSizeSelect.selectOption({ label: '100' });
     await page.waitForTimeout(500);
+    pageSize = await pageSizeSelect.evaluate((select) => Number(select.value));
   }
 
   const snapshot = await page.evaluate(() => {
@@ -97,7 +134,23 @@ async function refreshClients() {
       .map((item) => clean(item.innerText))
       .filter(Boolean);
     const bodyText = clean(document.body.innerText);
-    return { rows: [...new Set([...rows, ...cards])], rowDetails, rowRecords, bodyText };
+    const countMatch = bodyText.match(/(?:showing\s+)?\d+\s*(?:-|–|to)\s*\d+\s+of\s+(\d+)\b/i);
+    const nextControl = [...document.querySelectorAll('a, button, [role="button"]')].find((item) =>
+      /next/i.test(`${item.getAttribute('aria-label') || ''} ${item.getAttribute('title') || ''} ${clean(item.innerText)}`)
+    );
+    const nextPageAvailable = nextControl
+      ? !(nextControl.disabled
+        || nextControl.getAttribute('aria-disabled') === 'true'
+        || /\bdisabled\b/i.test(String(nextControl.className)))
+      : null;
+
+    return {
+      rows: [...new Set([...rows, ...cards])],
+      rowDetails,
+      rowRecords,
+      expectedRowCount: countMatch ? Number(countMatch[1]) : null,
+      nextPageAvailable
+    };
   });
 
   const pageTitle = await page.title();
@@ -109,115 +162,166 @@ async function refreshClients() {
         .map((cells) => parseClient(cells.join(' '), cells))
     : candidates.map(parseClient);
 
-  const detailPage = await context.newPage();
-  for (const record of snapshot.rowRecords) {
-    const client = clients.find((item) => item.name === record.cells[0]);
-    if (!client || !record.detailUrl) {
-      continue;
-    }
-
-    try {
-      await detailPage.goto(record.detailUrl, { waitUntil: 'domcontentloaded' });
-      await detailPage.waitForLoadState('networkidle', { timeout: 15000 }).catch(() => {});
-      await detailPage.waitForTimeout(500);
-      const detailText = await detailPage.locator('body').innerText();
-      const detail = parseEnvironmentDetails(detailText);
-      for (const [field, value] of Object.entries(detail)) {
-        if (value) {
-          client[field] = value;
-        }
-      }
-    } catch (_error) {
-    }
+  const clientsByName = new Map();
+  for (const client of clients) {
+    const matches = clientsByName.get(client.name) || [];
+    matches.push(client);
+    clientsByName.set(client.name, matches);
   }
-  await detailPage.close();
 
-  const result = {
-    clients,
-    fetchedAt: new Date().toISOString(),
-    message: isMicrosoftSignIn
-      ? 'SSO is required. Complete sign-in in the Playwright browser window, then press Refresh data again.'
-      : clients.length
-        ? null
-        : 'No Live client rows were detected. The site may still need SSO, or its table selectors need tuning.',
-    diagnostics: {
-      candidateCount: candidates.length,
-      sampleRows: candidates.slice(0, 5),
-      rowDetails: snapshot.rowDetails.slice(0, 5),
-      detailCount: snapshot.rowRecords.filter((record) => record.detailUrl).length,
-      testDataCount: clients.filter((client) => client.testVersion || client.testDate).length,
-      pageTextSample: snapshot.bodyText.slice(0, 4000),
-      pageTitle,
-      currentUrl: page.url()
+  let detailsAttempted = 0;
+  let detailsFailed = 0;
+  let detailsSkipped = 0;
+  const detailPage = await context.newPage();
+  try {
+    for (const record of snapshot.rowRecords) {
+      const matchingClients = clientsByName.get(record.cells[0]) || [];
+      const client = matchingClients.shift();
+      if (!client || !record.detailUrl) {
+        detailsSkipped += 1;
+        continue;
+      }
+
+      detailsAttempted += 1;
+      try {
+        await detailPage.goto(record.detailUrl, { waitUntil: 'domcontentloaded' });
+        await waitForNetworkIdle(detailPage);
+        await detailPage.waitForTimeout(500);
+        const detailTitle = await detailPage.title();
+        if (/login\.microsoftonline\.com/i.test(detailPage.url()) || /sign in to your account/i.test(detailTitle)) {
+          detailsFailed += 1;
+          continue;
+        }
+        const detailText = await detailPage.locator('body').innerText();
+        const detail = parseEnvironmentDetails(detailText);
+        if (!Object.values(detail).some(Boolean)) {
+          detailsFailed += 1;
+          continue;
+        }
+        for (const [field, value] of Object.entries(detail)) {
+          if (value) {
+            client[field] = value;
+          }
+        }
+      } catch (error) {
+        detailsFailed += 1;
+        console.warn('Unable to collect a client detail page.', error.message);
+      }
     }
+  } finally {
+    await detailPage.close();
+  }
+
+  if (clients.length > snapshot.rowRecords.length) {
+    detailsSkipped += clients.length - snapshot.rowRecords.length;
+  }
+
+  const listComplete = isListComplete({
+    pageSize,
+    rowCount: clients.length,
+    expectedRowCount: snapshot.expectedRowCount,
+    nextPageAvailable: snapshot.nextPageAvailable
+  });
+  const detailsComplete = areDetailsComplete({
+    clientCount: clients.length,
+    detailRowCount: snapshot.rowRecords.length,
+    attempted: detailsAttempted,
+    failed: detailsFailed,
+    skipped: detailsSkipped
+  });
+  const complete = !isMicrosoftSignIn && listComplete && detailsComplete;
+  const diagnostics = {
+    listRowCount: clients.length,
+    expectedRowCount: snapshot.expectedRowCount,
+    pageSize,
+    nextPageAvailable: snapshot.nextPageAvailable,
+    detailsAttempted,
+    detailsFailed,
+    detailsSkipped
   };
-  if (clients.length) {
-    lastResult = {
-      ...result,
-      snapshotSavedAt: saveLastGoodResult(result),
-      fromSnapshot: false
-    };
+  const message = isMicrosoftSignIn
+    ? 'SSO is required. Complete sign-in in the Playwright browser window, then press Refresh data again.'
+    : !clients.length
+      ? 'No Live client rows were detected. The site may still need SSO or its selectors may need updating.'
+      : !listComplete
+        ? 'The client list may be incomplete or pagination could not be verified. No new snapshot was saved.'
+        : !detailsComplete
+          ? 'Some client detail pages could not be collected. No new snapshot was saved.'
+          : null;
+
+  if (complete) {
+    lastResult = saveLastGoodResult({
+      clients,
+      fetchedAt: new Date().toISOString(),
+      message: null,
+      refreshStatus: 'complete',
+      completeness: 'complete',
+      fromSnapshot: false,
+      diagnostics
+    });
     return lastResult;
   }
 
-  return lastResult
-    ? { ...lastResult, message: `${result.message} Showing the last good snapshot.` }
-    : result;
+  if (lastResult) {
+    lastResult = sanitizeResult({
+      ...lastResult,
+      message: `${message} Showing the last saved snapshot.`,
+      refreshStatus: 'incomplete',
+      fromSnapshot: true,
+      diagnostics
+    });
+    return lastResult;
+  }
+
+  return sanitizeResult({
+    clients: [],
+    fetchedAt: null,
+    message,
+    refreshStatus: 'incomplete',
+    completeness: 'incomplete',
+    diagnostics
+  });
 }
 
 function loadLastGoodResult() {
   try {
     const saved = JSON.parse(fs.readFileSync(snapshotPath, 'utf8'));
-    if (Array.isArray(saved.clients) && saved.clients.length) {
-      return { ...saved, fromSnapshot: true };
+    if (!Array.isArray(saved.clients) || !saved.clients.length) {
+      return null;
     }
-  } catch (_error) {
+
+    const sanitized = sanitizeResult({
+      ...saved,
+      completeness: saved.completeness || 'unverified',
+      fromSnapshot: true
+    });
+    const legacyDataPresent = saved.clients.some((client) => Object.hasOwn(client, 'sourceText'))
+      || ['pageTextSample', 'sampleRows', 'rowDetails', 'pageTitle', 'currentUrl']
+        .some((field) => Object.hasOwn(saved.diagnostics || {}, field));
+    if (legacyDataPresent) {
+      writeSnapshot(sanitized);
+    }
+    return sanitized;
+  } catch (error) {
+    if (error.code !== 'ENOENT') {
+      console.error('Unable to read the saved OVCD snapshot.', error);
+    }
+    return null;
   }
-  return null;
+}
+
+function writeSnapshot(result) {
+  fs.mkdirSync(path.dirname(snapshotPath), { recursive: true });
+  const temporaryPath = `${snapshotPath}.${process.pid}.tmp`;
+  fs.writeFileSync(temporaryPath, JSON.stringify(sanitizeResult(result), null, 2));
+  fs.renameSync(temporaryPath, snapshotPath);
 }
 
 function saveLastGoodResult(result) {
   const snapshotSavedAt = new Date().toISOString();
-  fs.mkdirSync(path.dirname(snapshotPath), { recursive: true });
-  fs.writeFileSync(snapshotPath, JSON.stringify({ ...result, snapshotSavedAt }, null, 2));
-  return snapshotSavedAt;
-}
-
-function parseClient(text, cells = []) {
-  const normalized = text.replace(/\s+/g, ' ').trim();
-  const versionMatches = [...normalized.matchAll(/(?:prod(?:uction)?|test)\s*(?:version|ver(?:sion)?)?\s*[:#-]?\s*([0-9][\w.-]*)/gi)];
-  const dateMatches = [...normalized.matchAll(/(?:last\s+)?(?:installed|upgraded|install|upgrade)[^0-9]*(\d{1,4}[\/.-]\d{1,2}[\/.-]\d{1,4}|\d{1,2}\s+[A-Za-z]{3,9}\s+\d{2,4}|[A-Za-z]{3,9}\s+\d{1,2},?\s+\d{2,4})/gi)];
-  const name = normalized.split(/\b(?:live|prod(?:uction)?|test)\b/i)[0].replace(/[|,:;-]+$/, '').trim();
-
-  return {
-    name: cells[0] || name || normalized.slice(0, 100),
-    status: 'Live',
-    productionVersion: cells[2] || versionMatches.find((match) => /prod/i.test(match[0]))?.[1] || '',
-    productionDate: dateMatches[0]?.[1] || '',
-    testVersion: versionMatches.find((match) => /test/i.test(match[0]))?.[1] || '',
-    testDate: dateMatches[1]?.[1] || '',
-    sourceText: normalized
-  };
-}
-
-function parseEnvironmentDetails(text) {
-  const normalized = text.replace(/\s+/g, ' ').trim();
-  const production = normalized.match(/PROD Environment.*?Prod Version Number\s+([^\s]+).*?Last Installed\/Upgraded Date\s+([^\s]+)/i);
-  const test = normalized.match(/TEST Environment.*?TEST Version Number\s+([^\s]+).*?Last Installed\/Upgraded Date\s+([^\s]+)/i);
-  const count = (label) => normalized.match(new RegExp(`${label}\\s*[:#-]?\\s*(\\d+)`, 'i'))?.[1] || '';
-
-  return {
-    productionVersion: production?.[1] || '',
-    productionDate: production?.[2] || '',
-    testVersion: test?.[1] || '',
-    testDate: test?.[2] || '',
-    tabletsCount: count('Tablets Count'),
-    stbCount: count('STB Count'),
-    tvCount: count('TV Count'),
-    aioCount: count('AIO Count'),
-    ddsCount: count('DDS Count'),
-    dwbDeviceCount: count('DWB Device Count')
-  };
+  const saved = sanitizeResult({ ...result, snapshotSavedAt });
+  writeSnapshot(saved);
+  return saved;
 }
 
 app.listen(port, '127.0.0.1', () => {
